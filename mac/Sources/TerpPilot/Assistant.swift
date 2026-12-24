@@ -43,7 +43,17 @@ import TerpCore
     var live: Bool { phase != .asleep && phase != .opening && open }
     var busy: Bool { phase == .working || phase == .holding }
     private(set) var open = false                                // the microphone is on
-    var mood: Mark.Mood { phase == .holding ? .ask : phase == .working ? .working : failed ? .broken : open && !muted ? .on : .off }
+    private(set) var awake = false                               // listening for commands (always true when wake phrase is off)
+    var activeWakePhrase: String {
+        let t = Words.clampPhrase(prefs.wakeWord).trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "Hey Wiki" : t
+    }
+    var activeStopPhrase: String {
+        let t = Words.clampPhrase(prefs.stopPhrase).trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "Stop listening" : t
+    }
+    var standby: Bool { open && !muted && prefs.wakeWordEnabled && !awake && !busy && !dictating && !speaking }
+    var mood: Mark.Mood { phase == .holding ? .ask : phase == .working ? .working : failed ? .broken : open && !muted && !standby ? .on : .off }
     var shortcut: String { Shortcut.choices[max(0, min(prefs.shortcut, Shortcut.choices.count - 1))].name }
 
     // MARK: parts
@@ -59,6 +69,10 @@ import TerpCore
     @ObservationIgnored private var talk: [String] = []
     @ObservationIgnored private var begun: (text: String, at: Date)?          // "Open", and then a pause
     @ObservationIgnored private var heard = ""
+    @ObservationIgnored private var ambient = ""
+    @ObservationIgnored private var ambientAt = Date.distantPast
+    @ObservationIgnored private var wakeHeard = ""
+    @ObservationIgnored private var strippingWake = false
     @ObservationIgnored private var changedAt = Date()
     @ObservationIgnored private var tried = ""
     @ObservationIgnored private var deaf = Date.distantPast
@@ -170,6 +184,10 @@ import TerpCore
     @ObservationIgnored private var trusted = false
 
     private func applied(_ old: Preferences) {
+        let clampedWake = Words.clampPhrase(prefs.wakeWord)
+        if prefs.wakeWord != clampedWake { prefs.wakeWord = clampedWake; return }
+        let clampedStop = Words.clampPhrase(prefs.stopPhrase)
+        if prefs.stopPhrase != clampedStop { prefs.stopPhrase = clampedStop; return }
         // What was said to one brain is not passed on to another.
         if prefs.brain != old.brain || prefs.serverAddress != old.serverAddress { talk = [] }
         if old.speaks && !prefs.speaks { voice.hush() }          // also in the middle of a sentence
@@ -183,6 +201,18 @@ import TerpCore
             if open || opening { hangUp() }
             syncEars()
             if prefs.sttMode == .external && !xaiLoaded { Task { await ensureXAIKey() } }
+        }
+        if open && prefs.wakeWordEnabled != old.wakeWordEnabled {
+            if !prefs.wakeWordEnabled {
+                awake = true; ambient = ""; wakeHeard = ""; strippingWake = false
+                if !busy && line.isEmpty { put("Listening") }
+            } else if !busy && !dictating {
+                awake = false; heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false
+                ears.cut(); put("")
+            }
+        }
+        if open && prefs.sttMode == .local && (prefs.wakeWordEnabled != old.wakeWordEnabled || prefs.wakeWord != old.wakeWord || prefs.stopPhraseEnabled != old.stopPhraseEnabled || prefs.stopPhrase != old.stopPhrase) {
+            names()
         }
         if prefs.shortcut != old.shortcut { shortcutTaken = !key.use(prefs.shortcut) }
         overlay.pointer = prefs.pointer; overlay.recorded = prefs.recorded
@@ -254,11 +284,13 @@ import TerpCore
     private func keyUp() {
         isDown = false
         guard pushing, Date().timeIntervalSince(pressed) > 0.4 else { return }      // held down: push to talk
+        promotePushToTalk()
         endAfter = true; settling = true
         let mine = round
         Task {
             // The microphone may still be opening, and the last word may still be on its way.
             while self.opening && mine == self.round { try? await Task.sleep(for: .milliseconds(50)) }
+            self.promotePushToTalk()
             try? await Task.sleep(for: .milliseconds(380)); guard mine == self.round, self.open else { return }
             for _ in 0..<20 where Date().timeIntervalSince(self.changedAt) < 0.25 { try? await Task.sleep(for: .milliseconds(40)) }
             while self.trying { try? await Task.sleep(for: .milliseconds(40)) }
@@ -266,6 +298,18 @@ import TerpCore
             self.settling = false
             if !self.heard.isEmpty, !self.speaking { self.commit() }          // also while something runs: then it waits its turn. An answer that is spoken would wipe it away
             self.finishPush()          // the numbers and the ring on the screen stay
+        }
+    }
+
+    /// Holding the shortcut (push-to-talk) bypasses wake-phrase standby and keeps anything already spoken.
+    private func promotePushToTalk() {
+        guard open, standby else { return }
+        awake = true; strippingWake = false; wakeHeard = ""
+        let pending = ambient; ambient = ""
+        if !pending.isEmpty {
+            hear(pending)
+        } else if !busy {
+            put("Listening")
         }
     }
 
@@ -286,11 +330,12 @@ import TerpCore
             guard mine == round else { return }             // ended or opened again meanwhile
             do {
                 try got.get()
-                open = true; heard = ""; tried = ""; lastWord = Date()
+                open = true; heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false; lastWord = Date()
+                awake = !prefs.wakeWordEnabled || (isDown && pushing && Date().timeIntervalSince(pressed) > 0.4)
                 if phase == .opening { phase = .listening }
-                if !busy { put("Listening") }
+                if !busy { put(standby ? "" : "Listening") }
                 NSSound(named: "Tink")?.play()
-                names(); Task { await brains.warm().value; if mine == round { readAhead() } }
+                names(); Task { await brains.warm().value; if mine == round, !standby { readAhead() } }
             } catch {
                 if phase == .opening { phase = .asleep }
                 tell((error as? Down)?.description ?? "The microphone could not be opened.", bad: true)
@@ -303,7 +348,10 @@ import TerpCore
     /// Names that may be said next, so that they are written as they are spelled: apps, routines, and what the buttons in front are called. Never what stands in a field, and never sent to external STT providers.
     private func names() {
         guard prefs.sttMode == .local else { return }
-        let desktop = desktop, ears = ears, own = routines.map(\.name)
+        var extra: [String] = []
+        if prefs.wakeWordEnabled { extra.append(activeWakePhrase) }
+        if prefs.stopPhraseEnabled { extra.append(activeStopPhrase) }
+        let desktop = desktop, ears = ears, own = extra + routines.map(\.name)
         Task.detached {
             let s = desktop.current()?.twin(); try? s?.read()          // a job may be reading the same window
             let there = (s?.rows ?? []).filter { !$0.kind.holdsText && $0.kind != .text }.map { $0.label.flat }.filter { (3...40).contains($0.count) && $0.split(separator: " ").count <= 4 }
@@ -316,11 +364,18 @@ import TerpCore
     func hangUp(keep: Bool = false) {
         if open || opening { ears.close() }
         if !keep, job != nil { sheet += 1 }                 // what should be written after this job is not any more: nobody knows where the cursor is then
-        round += 1; open = false; opening = false; dictating = false; muted = false; ears.muted = false; endAfter = false; settling = false; heard = ""; aiming = nil
+        round += 1; open = false; opening = false; awake = false; dictating = false; muted = false; ears.muted = false; endAfter = false; settling = false; heard = ""; ambient = ""; wakeHeard = ""; strippingWake = false; aiming = nil
         if !busy { phase = .asleep; put("") }
         pilot.stopRolling(); if !keep { pilot.dropChoice() }
     }
-    func mute() { muted.toggle(); ears.muted = muted; heard = ""; tried = ""; aiming = nil; ears.cut(); put(muted ? "Muted" : "Listening") }
+    func mute() { muted.toggle(); ears.muted = muted; heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false; aiming = nil; ears.cut(); put(muted ? "Muted" : standby ? "" : "Listening") }
+
+    private func enterStandby() {
+        waiting = []; awake = false; heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false
+        ears.cut()
+        if !busy { phase = .listening; put("") }
+        NSSound(named: "Pop")?.play()
+    }
 
     // MARK: hearing
 
@@ -330,13 +385,40 @@ import TerpCore
             if Words.isStop(text) { ears.cut(); stop() }
             return
         }
-        guard text != heard else { return }
+        var spoken = text
+        if standby {
+            guard let after = Words.extractAfterWake(text, phrase: activeWakePhrase) else {
+                ambient = text; ambientAt = Date()
+                return
+            }
+            awake = true; ambient = ""; strippingWake = true; lastWord = Date()
+            NSSound(named: "Tink")?.play()
+            if after.isEmpty {
+                wakeHeard = text; changedAt = Date()
+                if !busy { put("Listening") }
+                return
+            }
+            wakeHeard = ""
+            spoken = after
+        } else if strippingWake {
+            if let after = Words.extractAfterWake(text, phrase: activeWakePhrase) {
+                if after.isEmpty {
+                    wakeHeard = text; changedAt = Date()
+                    return
+                }
+                wakeHeard = ""
+                spoken = after
+            } else {
+                strippingWake = false
+            }
+        }
+        guard spoken != heard else { return }
         if dictating, heard.isEmpty { aiming = job == nil ? Task.detached { [desktop] in desktop.current()?.key } : nil }
         if heard.isEmpty { readAhead() }
-        heard = text; changedAt = Date(); lastWord = Date()
-        if phase == .listening { line = text; sub = ""; yours = true; took = ""; shownAt = Date() }
+        heard = spoken; changedAt = Date(); lastWord = Date()
+        if phase == .listening { line = spoken; sub = ""; yours = true; took = ""; shownAt = Date() }
         // "Stop" never waits for a pause.
-        if Words.isStop(text) && (busy || trying || pilot.rolling) || pilot.rolling && Words.isEnough(text) { ears.cut(); heard = ""; stop() }
+        if Words.isStop(spoken) && (busy || trying || pilot.rolling) || pilot.rolling && Words.isEnough(spoken) { ears.cut(); heard = ""; wakeHeard = ""; strippingWake = false; stop() }
     }
 
     /// Most requests are about the window in front. A model on the user's own machine reads it while they speak: when the microphone opens, and again with the first word, because it may be another window by then.
@@ -348,7 +430,7 @@ import TerpCore
     private func sounding(_ on: Bool) {
         speaking = on
         guard !on else { return }
-        deaf = Date().addingTimeInterval(0.35); lastWord = Date(); heard = ""; ears.cut()
+        deaf = Date().addingTimeInterval(0.35); lastWord = Date(); heard = ""; ambient = ""; wakeHeard = ""; strippingWake = false; ears.cut()
         let mine = round
         Task { try? await Task.sleep(for: .milliseconds(360)); guard !self.speaking, mine == self.round else { return }; self.ears.cut(); self.finishPush() }
     }
@@ -361,6 +443,9 @@ import TerpCore
         if !waiting.isEmpty, job == nil, !busy, !speaking { next() }
         if phase == .holding, Date().timeIntervalSince(askedAt) > 180 { reply(false) }          // an old question is not answered by accident
         if !busy, !speaking, !locked, !late.isEmpty { let l = late.joined(separator: ". "); late = []; put(l); speak(l) }
+        if open, standby, isDown, pushing, Date().timeIntervalSince(pressed) > 0.4 { promotePushToTalk() }
+        if standby, !ambient.isEmpty, Date().timeIntervalSince(ambientAt) > 1.5 { ambient = ""; ears.cut(ears.place) }
+        if !standby, !wakeHeard.isEmpty, heard.isEmpty, Date().timeIntervalSince(changedAt) > 0.7 { wakeHeard = ""; strippingWake = false; ears.cut(ears.place) }
         if !heard.isEmpty, open, !speaking {
             let still = Date().timeIntervalSince(changedAt)
             // A no counts at once. After a yes there may still come a "wait".
@@ -373,14 +458,14 @@ import TerpCore
         // What was said or done stays for a moment, then only the mark is left.
         if phase == .listening, heard.isEmpty, !line.isEmpty, !speaking, Date().timeIntervalSince(shownAt) > max(2.6, 1.2 + Double(line.count) * 0.055), line != "Muted" { put("") }
         if phase == .asleep, !line.isEmpty, !speaking, Date().timeIntervalSince(shownAt) > max(4, 1.4 + Double(line.count) * 0.06) { put(""); failed = false }
-        // A microphone nobody talks to is closed again.
-        if open, !busy, !speaking, !pilot.rolling, Date().timeIntervalSince(lastWord) > 180 { hangUp() }
+        // A microphone nobody talks to is closed again (except local on-device wake-phrase standby).
+        if open, !busy, !speaking, !pilot.rolling, !(standby && prefs.sttMode == .local), Date().timeIntervalSince(lastWord) > 180 { hangUp() }
         if Date().timeIntervalSince(looked) > 1.5 { looked = Date(); permits.look(); listenForEscape() }
     }
 
     private func commit() {
         let t = heard
-        heard = ""; tried = ""; ears.cut(ears.place)
+        heard = ""; tried = ""; wakeHeard = ""; strippingWake = false; ears.cut(ears.place)
         guard !t.isEmpty else { return }
         said(t)
     }
@@ -411,17 +496,29 @@ import TerpCore
             if Words.endsDictation(t) { dictating = false; return tell("Dictation is off", aloud: false) }
             return write(t)
         }
-        if Words.isGoodbye(t) && open { voice.hush(); hangUp(); return }
-        switch Words.mode(t) {
+        var command = t
+        if prefs.wakeWordEnabled, let after = Words.extractAfterWake(t, phrase: activeWakePhrase, leadingOnly: true) {
+            if after.isEmpty {
+                if !busy { put("Listening") }
+                return
+            }
+            command = after
+        }
+        if open, prefs.stopPhraseEnabled, Words.matchesStopPhrase(command, phrase: activeStopPhrase) {
+            voice.hush()
+            if prefs.wakeWordEnabled { enterStandby() } else { hangUp() }
+            return
+        }
+        switch Words.mode(command) {
         case .hush: quiet = true; return tell("Quiet mode is on", aloud: false)
         case .loud: quiet = false; return tell("I can talk again")
         case .dictate where endAfter || isDown && pushing: return tell("Tap the key instead of holding it, then say “dictation”", aloud: false)          // the microphone is only open while the key is held
         case .dictate: dictating = true; book += 1; aiming = nil; written = written.filter { $0.key > book - 4 }; spoiled = spoiled.filter { $0 > book - 20 }; put("Dictating", "Say “done” to end"); return
         case nil: break
         }
-        if busy || job != nil || !waiting.isEmpty { waiting.append(Next(goal: t)); sub = "Next: \(t.cut(44))"; return }
-        if let r = services.routine(for: t) { return run(r) }
-        let all = begun.flatMap { Date().timeIntervalSince($0.at) < 12 ? Words.whole($0.text, t) : nil } ?? t
+        if busy || job != nil || !waiting.isEmpty { waiting.append(Next(goal: command)); sub = "Next: \(command.cut(44))"; return }
+        if let r = services.routine(for: command) { return run(r) }
+        let all = begun.flatMap { Date().timeIntervalSince($0.at) < 12 ? Words.whole($0.text, command) : nil } ?? command
         begun = Words.stump(all) == nil ? nil : (all, Date())
         begin(all, quick: false)
     }
@@ -490,7 +587,7 @@ import TerpCore
         trying = false; after(place)                        // from here on, what is said waits its turn
     }
     /// What was said up to there has been dealt with. The rest is heard now, before anybody closes the microphone.
-    private func after(_ place: CMTime) { heard = ""; tried = ""; let rest = ears.cut(place, tell: false); if !rest.isEmpty { hear(rest) } }
+    private func after(_ place: CMTime) { heard = ""; tried = ""; wakeHeard = ""; strippingWake = false; let rest = ears.cut(place, tell: false); if !rest.isEmpty { hear(rest) } }
     private func rested() { if phase == .working || phase == .holding { phase = open ? .listening : .asleep } }
 
     /// `place`: what was said after it, while the job ran, is still to come.
@@ -529,7 +626,7 @@ import TerpCore
     private func steps(of r: Routine) -> [Next] { runs += 1; return r.goals.map { Next(goal: $0, of: runs) } }
 
     func stop() {
-        waiting = []; instead = false; chain = nil; dictating = false; written = [:]; book += 1; sheet += 1; heard = ""; tried = ""; aiming = nil; if open { ears.cut() }
+        waiting = []; instead = false; chain = nil; dictating = false; written = [:]; book += 1; sheet += 1; heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false; aiming = nil; if open { ears.cut() }
         halting = job != nil; voice.hush(); pilot.stopRolling(); pilot.halt(); pilot.dropChoice()
         if phase == .holding { reply(false) }
         if job == nil { overlay.clear(); put(open ? "Stopped" : "") } else { line = "Stopping"; yours = false }
@@ -561,7 +658,7 @@ import TerpCore
         askedAt = Date()
         AccessibilityNotification.Announcement("TerpPilot asks: \(what.count > 300 ? what.cut(300) + " There is more on the screen." : what)").post()
         phase = .holding; question = what; line = "Should I do this?"; sub = open && !muted ? "Say yes or no" : ""; yours = false
-        heard = ""; ears.cut(question: true)            // a yes from before the question does not count
+        heard = ""; ambient = ""; wakeHeard = ""; strippingWake = false; ears.cut(question: true)            // a yes from before the question does not count
         NSSound(named: "Pop")?.play()
         if open && !quiet && prefs.speaks && !NSWorkspace.shared.isVoiceOverEnabled { speak(what.count > 240 ? what.flat.cut(200) + " There is more on the screen. Should I?" : what.flat + ". Should I?") }
         return await withCheckedContinuation { answer = $0 }
@@ -669,7 +766,7 @@ import TerpCore
     #if DEBUG
     /// For pictures of every state, without a microphone or a job.
     /// Listens without a microphone: `demoHear` brings the words instead. From there on everything is real.
-    func demo() { prefs.ready = true; prefs.speaks = false; open = true; phase = .listening; ticker = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } } }
+    func demo() { prefs.ready = true; prefs.speaks = false; prefs.wakeWordEnabled = false; open = true; awake = true; phase = .listening; ticker = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } } }
     func demoHear(_ t: String) { ears.levels.pretend(); hear(t) }
     func pretendAsk(_ q: String) async -> Bool { await ask(q) }
     func pretend(_ p: Phase, open o: Bool = true, _ l: String, sub s: String = "", yours y: Bool = false, took t: String = "", question q: String = "", history h: [Record]? = nil, routines r: [Routine]? = nil, notes n: [String]? = nil, privates v: [Shut]? = nil, alarms a: [Alarm]? = nil, undo: Bool = false, watches w: [Watch] = []) {

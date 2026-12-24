@@ -76,7 +76,7 @@ struct Home: View {
     @State private var text = ""
     @FocusState private var writing: Bool
 
-    private var head: String { terp.line.isEmpty ? (terp.muted ? "Muted" : terp.open ? "Listening" : "What should I do?") : terp.line }
+    private var head: String { terp.line.isEmpty ? (terp.muted ? "Muted" : terp.standby ? "Say “\(terp.activeWakePhrase)”" : terp.open ? "Listening" : "What should I do?") : terp.line }
     private var under: String {
         if !terp.sub.isEmpty { return terp.sub }
         if terp.phase == .holding { return terp.open ? "Say yes or no" : "Nothing happens until you answer" }
@@ -84,6 +84,7 @@ struct Home: View {
         if !terp.took.isEmpty { return terp.took }
         if terp.yours { return "Go on, or pause and I start" }
         if terp.muted { return "Terp hears nothing until you unmute it" }
+        if terp.standby { return "Waiting for your wake phrase, or hold \(terp.shortcut) to talk" }
         return terp.open ? "Say it in your own words" : "Press \(terp.shortcut) in any app and talk, or type it here"
     }
 

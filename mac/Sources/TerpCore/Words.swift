@@ -98,6 +98,70 @@ public enum Words {
     /// Done, and the microphone should close. "Turn it off" is about something else.
     public static func isGoodbye(_ text: String) -> Bool { goodbye.full(joined(text)) != nil }
 
+    // MARK: wake & stop-listening phrases
+
+    public static let maxPhraseLength = 20
+    private static let tokenRule = Rule(#"[\p{L}\p{N}\p{M}'’]+"#)
+    private static let wakeLeadTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.:;!?-—–…"))
+    private static let stopEdges: Set<String> = ["okay", "ok", "alright", "hey", "please", "thanks", "thank", "you", "now", "um", "uh", "well", "just"]
+
+    /// Keeps a configurable phrase single-line and within `limit` characters.
+    public static func clampPhrase(_ text: String, limit: Int = maxPhraseLength) -> String {
+        let cap = max(0, limit)
+        let singleLine = text.replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        return singleLine.count > cap ? String(singleLine.prefix(cap)) : singleLine
+    }
+
+    /// If `text` contains `phrase` as a contiguous whole-word match (case- and punctuation-insensitive),
+    /// returns everything spoken after it (empty string if only the wake phrase was said). Otherwise `nil`.
+    /// When `leadingOnly` is true, only matches if the phrase appears at the start of `text` (after optional filler).
+    public static func extractAfterWake(_ text: String, phrase: String, leadingOnly: Bool = false) -> String? {
+        let want = clean(phrase)
+        guard !want.isEmpty else { return nil }
+        let matches = tokenRule.all(text)
+        var tokens: [(word: String, range: Range<String.Index>)] = []
+        for m in matches {
+            let parts = clean(String(text[m.range]))
+            for p in parts { tokens.append((p, m.range)) }
+        }
+        guard tokens.count >= want.count else { return nil }
+
+        let limit = tokens.count - want.count
+        for i in 0...limit {
+            if leadingOnly && i > 0 {
+                let prefix = tokens[0..<i].map(\.word)
+                if !prefix.allSatisfy({ stopEdges.contains($0) }) { break }
+            }
+            var matched = true
+            for j in 0..<want.count {
+                if tokens[i + j].word != want[j] { matched = false; break }
+            }
+            if matched {
+                let afterIndex = tokens[i + want.count - 1].range.upperBound
+                let rawTail = String(text[afterIndex...])
+                let trimmed = rawTail.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanedTail = String(trimmed.drop(while: { ch in ch.unicodeScalars.allSatisfy { wakeLeadTrim.contains($0) } }))
+                return cleanedTail.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return nil
+    }
+
+    /// True when `text` matches the configured stop-listening `phrase` (allowing optional polite edge words,
+    /// while rejecting questions and unrelated sentences).
+    public static func matchesStopPhrase(_ text: String, phrase: String) -> Bool {
+        guard !text.contains("?") else { return false }
+        let want = clean(phrase)
+        guard !want.isEmpty else { return false }
+        var said = clean(text)
+        guard !said.isEmpty else { return false }
+        while said.count > want.count, stopEdges.contains(said[0]) { said.removeFirst() }
+        while said.count > want.count, stopEdges.contains(said[said.count - 1]) { said.removeLast() }
+        return said == want
+    }
+
     // MARK: when is a sentence over
 
     private static let half = Rule(#"(?:\.\.+|…)\W*$|\b(?:and|or|but|so|because|then|to|the|a|an|some|of|with|for|like|um|uh)\W*$"#, .caseInsensitive)

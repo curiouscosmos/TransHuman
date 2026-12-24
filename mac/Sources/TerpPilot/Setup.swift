@@ -44,6 +44,10 @@ struct Preferences: Codable, Equatable {
     var ttsMode = SpeechMode.local
     var ttsProvider = ExternalSpeechProvider.grok
     var grokVoice = "eve"
+    var wakeWordEnabled = false
+    var wakeWord = "Hey Wiki"
+    var stopPhraseEnabled = true
+    var stopPhrase = "Stop listening"
     var shortcut = 0
     var bar = false                     // stays on screen while Terp is asleep
     var spot: Spot?                     // where the user dragged it
@@ -57,6 +61,9 @@ struct Preferences: Codable, Equatable {
         func get<T: Decodable>(_ k: CodingKeys, _ v: inout T) { if let x = try? c.decode(T.self, forKey: k) { v = x } }
         get(.ready, &ready); get(.brain, &brain); get(.chatgptModel, &chatgptModel); get(.claudeModel, &claudeModel); get(.thinkerModel, &thinkerModel); get(.geminiModel, &geminiModel); get(.geminiThinker, &geminiThinker); get(.serverAddress, &serverAddress); get(.serverModel, &serverModel); get(.serverSees, &serverSees); get(.serverThinks, &serverThinks)
         get(.speaks, &speaks); get(.voice, &voice); get(.sttMode, &sttMode); get(.sttProvider, &sttProvider); get(.ttsMode, &ttsMode); get(.ttsProvider, &ttsProvider); get(.grokVoice, &grokVoice)
+        get(.wakeWordEnabled, &wakeWordEnabled); get(.wakeWord, &wakeWord); get(.stopPhraseEnabled, &stopPhraseEnabled); get(.stopPhrase, &stopPhrase)
+        wakeWord = Words.clampPhrase(wakeWord)
+        stopPhrase = Words.clampPhrase(stopPhrase)
         get(.shortcut, &shortcut); get(.bar, &bar); get(.spot, &spot); get(.pointer, &pointer); get(.recorded, &recorded); get(.pictures, &pictures)
     }
 }

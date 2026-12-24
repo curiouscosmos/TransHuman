@@ -28,7 +28,7 @@ struct CapsuleBar: View {
     }
     private var asking: Bool { terp.phase == .holding }
     private var tiny: Bool { !near && !terp.typing && !asking && terp.phase == .listening && terp.line.isEmpty && !terp.undoable }
-    private var words: String { terp.line.isEmpty ? (terp.open ? (terp.muted ? "Muted" : "Listening") : "Terp") : terp.line }
+    private var words: String { terp.line.isEmpty ? (terp.open ? (terp.muted ? "Muted" : terp.standby ? "Say “\(terp.activeWakePhrase)”" : "Listening") : "Terp") : terp.line }
     private var width: CGFloat { tiny ? 60 : asking || terp.typing || terp.busy ? 420 : 420 }
 
     private var top: Bool { terp.prefs.spot?.top ?? false }

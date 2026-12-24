@@ -249,4 +249,61 @@ import Testing
         #expect(ExternalSpeechProvider.grok.sttNotice.contains("xAI"))
         #expect(ExternalSpeechProvider.grok.ttsNotice.contains("xAI"))
     }
+
+    // MARK: - Wake & stop-listening phrases
+
+    @Test func phraseClampingEnforcesMax20Chars() {
+        #expect(Words.maxPhraseLength == 20)
+        #expect(Words.clampPhrase("Hey Wiki") == "Hey Wiki")
+        #expect(Words.clampPhrase("12345678901234567890") == "12345678901234567890")
+        #expect(Words.clampPhrase("12345678901234567890EXTRA") == "12345678901234567890")
+        #expect(Words.clampPhrase("Hey\nWiki\r\nnow") == "Hey Wiki now")
+    }
+
+    @Test func wakePhraseExtraction() {
+        // Standalone wake phrase
+        #expect(Words.extractAfterWake("Hey Wiki", phrase: "Hey Wiki") == "")
+        #expect(Words.extractAfterWake("hey, wiki!", phrase: "Hey Wiki") == "")
+        #expect(Words.extractAfterWake("Hey-Wiki...", phrase: "Hey Wiki") == "")
+
+        // Inline command preserves original casing and punctuation
+        #expect(Words.extractAfterWake("Hey Wiki, open Calculator", phrase: "Hey Wiki") == "open Calculator")
+        #expect(Words.extractAfterWake("Hey, Wiki! Search YouTube for Lo-Fi", phrase: "Hey Wiki") == "Search YouTube for Lo-Fi")
+
+        // Ambient speech before wake phrase still triggers in standby (leadingOnly: false)
+        #expect(Words.extractAfterWake("yeah so hey wiki turn volume to 30", phrase: "Hey Wiki") == "turn volume to 30")
+
+        // Leading-only mode avoids stripping wake phrase from the middle of a command when already awake
+        #expect(Words.extractAfterWake("write a note saying Hey Wiki", phrase: "Hey Wiki", leadingOnly: true) == nil)
+        #expect(Words.extractAfterWake("okay hey wiki open Notes", phrase: "Hey Wiki", leadingOnly: true) == "open Notes")
+
+        // Whole-word boundary safety & non-matches
+        #expect(Words.extractAfterWake("Hey Wikipedia", phrase: "Hey Wiki") == nil)
+        #expect(Words.extractAfterWake("Hello world", phrase: "Hey Wiki") == nil)
+        #expect(Words.extractAfterWake("Hey Wiki", phrase: "") == nil)
+        #expect(Words.extractAfterWake("Hey Wiki", phrase: "   ") == nil)
+
+        // Custom wake phrases
+        #expect(Words.extractAfterWake("Computer, play jazz", phrase: "Computer") == "play jazz")
+        #expect(Words.extractAfterWake("Yo Jarvis open Xcode", phrase: "Yo Jarvis") == "open Xcode")
+    }
+
+    @Test func stopListeningPhraseMatching() {
+        // Default "Stop listening"
+        #expect(Words.matchesStopPhrase("Stop listening", phrase: "Stop listening"))
+        #expect(Words.matchesStopPhrase("Okay, stop listening please.", phrase: "Stop listening"))
+        #expect(Words.matchesStopPhrase("hey stop listening now", phrase: "Stop listening"))
+
+        // Custom phrases (including ones that contain filler words like "okay" or "now")
+        #expect(Words.matchesStopPhrase("Bye Wiki", phrase: "Bye Wiki"))
+        #expect(Words.matchesStopPhrase("please over and out thanks", phrase: "Over and out"))
+        #expect(Words.matchesStopPhrase("Okay now", phrase: "Okay now"))
+
+        // Rejects questions, emergency "stop", unrelated sentences, and empty phrases
+        #expect(!Words.matchesStopPhrase("Did it stop listening?", phrase: "Stop listening"))
+        #expect(!Words.matchesStopPhrase("How do I stop listening to this podcast", phrase: "Stop listening"))
+        #expect(!Words.matchesStopPhrase("Stop", phrase: "Stop listening"))
+        #expect(!Words.matchesStopPhrase("Stop listening", phrase: ""))
+        #expect(!Words.matchesStopPhrase("Stop listening", phrase: "   "))
+    }
 }

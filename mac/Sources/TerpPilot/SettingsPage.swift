@@ -54,6 +54,47 @@ struct SettingsPage: View {
                 Line(title: "Shortcut", about: terp.shortcutTaken ? "Another app uses this one. Choose a different one." : "Works in every app. Tap to talk, or hold it while you speak.") {
                     Picker("Shortcut", selection: $terp.prefs.shortcut) { ForEach(Shortcut.choices.indices, id: \.self) { Text(Shortcut.choices[$0].name).tag($0) } }.labelsHidden().fixedSize()
                 }
+                Line(title: "Wake phrase", about: "Only wake up and answer after you say this phrase. Holding the shortcut still talks right away.") {
+                    Toggle("Wake phrase", isOn: $terp.prefs.wakeWordEnabled).labelsHidden().toggleStyle(Switch())
+                }
+                if terp.prefs.wakeWordEnabled {
+                    HStack(spacing: 10) {
+                        Box(
+                            text: Binding(
+                                get: { terp.prefs.wakeWord },
+                                set: { terp.prefs.wakeWord = Words.clampPhrase($0) }
+                            ),
+                            hint: "Hey Wiki"
+                        )
+                        .accessibilityLabel("Wake phrase")
+                        Text("\(terp.prefs.wakeWord.count) / \(Words.maxPhraseLength)")
+                            .font(.system(size: 12.5).monospacedDigit())
+                            .foregroundStyle(Look.dim)
+                            .fixedSize()
+                    }
+                }
+                Line(
+                    title: "Stop listening phrase",
+                    about: terp.prefs.wakeWordEnabled ? "Say this phrase to return to wake-phrase standby." : "Say this phrase to stop listening and close the microphone."
+                ) {
+                    Toggle("Stop listening phrase", isOn: $terp.prefs.stopPhraseEnabled).labelsHidden().toggleStyle(Switch())
+                }
+                if terp.prefs.stopPhraseEnabled {
+                    HStack(spacing: 10) {
+                        Box(
+                            text: Binding(
+                                get: { terp.prefs.stopPhrase },
+                                set: { terp.prefs.stopPhrase = Words.clampPhrase($0) }
+                            ),
+                            hint: "Stop listening"
+                        )
+                        .accessibilityLabel("Stop listening phrase")
+                        Text("\(terp.prefs.stopPhrase.count) / \(Words.maxPhraseLength)")
+                            .font(.system(size: 12.5).monospacedDigit())
+                            .foregroundStyle(Look.dim)
+                            .fixedSize()
+                    }
+                }
                 Line(
                     title: "Speech recognition",
                     about: terp.prefs.sttMode == .local ? "Speech becomes text on this Mac." : terp.prefs.sttProvider.sttNotice,
