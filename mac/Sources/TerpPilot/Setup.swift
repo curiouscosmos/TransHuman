@@ -46,7 +46,7 @@ struct Preferences: Codable, Equatable {
     var grokVoice = "eve"
     var wakeWordEnabled = false
     var wakeWord = "Hey Wiki"
-    var stopPhraseEnabled = true
+    var stopPhraseEnabled = false
     var stopPhrase = "Stop listening"
     var shortcut = 0
     var bar = false                     // stays on screen while Terp is asleep

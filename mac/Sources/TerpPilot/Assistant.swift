@@ -370,18 +370,36 @@ import TerpCore
     }
     func mute() { muted.toggle(); ears.muted = muted; heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false; aiming = nil; ears.cut(); put(muted ? "Muted" : standby ? "" : "Listening") }
 
-    private func enterStandby() {
-        waiting = []; awake = false; heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false
-        ears.cut()
-        if !busy { phase = .listening; put("") }
-        NSSound(named: "Pop")?.play()
+    private func stopListeningByVoice() {
+        waiting = []; instead = false; chain = nil; dictating = false; written = [:]; book += 1; sheet += 1
+        heard = ""; tried = ""; ambient = ""; wakeHeard = ""; strippingWake = false; aiming = nil
+        halting = job != nil
+        voice.hush(); pilot.stopRolling(); pilot.halt(); pilot.dropChoice()
+        if phase == .holding { reply(false) }
+        if prefs.wakeWordEnabled {
+            awake = false
+            ears.cut()
+            if job == nil {
+                overlay.clear()
+                phase = .listening
+                put("Say “\(activeWakePhrase)”")
+            }
+            NSSound(named: "Pop")?.play()
+        } else {
+            hangUp()
+            if job == nil {
+                overlay.clear()
+                put("Stopped listening")
+            }
+        }
     }
 
     // MARK: hearing
 
     private func hear(_ text: String) {
         guard open, !muted else { return }
-        if speaking || Date() < deaf {              // it may be hearing itself. Only "stop" gets through
+        if speaking || Date() < deaf {              // it may be hearing itself. Only "stop" or the stop-listening phrase gets through
+            if prefs.stopPhraseEnabled, !standby, Words.matchesStopPhrase(text, phrase: activeStopPhrase) { stopListeningByVoice(); return }
             if Words.isStop(text) { ears.cut(); stop() }
             return
         }
@@ -410,6 +428,15 @@ import TerpCore
                 spoken = after
             } else {
                 strippingWake = false
+            }
+        }
+        if phase != .holding, prefs.stopPhraseEnabled {
+            let candidate = prefs.wakeWordEnabled
+                ? (Words.extractAfterWake(spoken, phrase: activeWakePhrase, leadingOnly: true) ?? spoken)
+                : spoken
+            if Words.matchesStopPhrase(candidate, phrase: activeStopPhrase) {
+                stopListeningByVoice()
+                return
             }
         }
         guard spoken != heard else { return }
@@ -491,11 +518,6 @@ import TerpCore
             if !yes, !Words.onlyAnswer(t), !Words.isStop(t) { instead = true; waiting = [Next(goal: t)] }        // "no, send it to Ada instead"
             return reply(yes)
         }
-        if Words.isStop(t) { return stop() }
-        if dictating {
-            if Words.endsDictation(t) { dictating = false; return tell("Dictation is off", aloud: false) }
-            return write(t)
-        }
         var command = t
         if prefs.wakeWordEnabled, let after = Words.extractAfterWake(t, phrase: activeWakePhrase, leadingOnly: true) {
             if after.isEmpty {
@@ -505,9 +527,13 @@ import TerpCore
             command = after
         }
         if open, prefs.stopPhraseEnabled, Words.matchesStopPhrase(command, phrase: activeStopPhrase) {
-            voice.hush()
-            if prefs.wakeWordEnabled { enterStandby() } else { hangUp() }
+            stopListeningByVoice()
             return
+        }
+        if Words.isStop(command) { return stop() }
+        if dictating {
+            if Words.endsDictation(command) { dictating = false; return tell("Dictation is off", aloud: false) }
+            return write(t)
         }
         switch Words.mode(command) {
         case .hush: quiet = true; return tell("Quiet mode is on", aloud: false)

@@ -103,7 +103,17 @@ public enum Words {
     public static let maxPhraseLength = 20
     private static let tokenRule = Rule(#"[\p{L}\p{N}\p{M}'’]+"#)
     private static let wakeLeadTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.:;!?-—–…"))
-    private static let stopEdges: Set<String> = ["okay", "ok", "alright", "hey", "please", "thanks", "thank", "you", "now", "um", "uh", "well", "just"]
+    private static let stopEdges: Set<String> = [
+        "okay", "ok", "alright", "all", "right", "hey", "hi", "yeah", "yep",
+        "please", "thanks", "thank", "you", "now", "um", "uh", "well", "just",
+        "so", "and", "then", "terp", "terppilot", "can", "could", "would", "will",
+        "go", "ahead", "that's", "thats", "it", "done",
+    ]
+    private static let stopRejectLead: Set<String> = [
+        "what", "what's", "whats", "who", "who's", "how", "why", "where", "when", "which",
+        "is", "are", "do", "does", "did", "write", "type", "say", "says", "send", "search",
+        "find", "remind", "remember", "google", "open", "tell", "ask", "read",
+    ]
 
     /// Keeps a configurable phrase single-line and within `limit` characters.
     public static func clampPhrase(_ text: String, limit: Int = maxPhraseLength) -> String {
@@ -149,17 +159,23 @@ public enum Words {
         return nil
     }
 
-    /// True when `text` matches the configured stop-listening `phrase` (allowing optional polite edge words,
-    /// while rejecting questions and unrelated sentences).
+    /// True when `text` matches the configured stop-listening `phrase` (allowing optional polite lead/trail words,
+    /// while rejecting questions and unrelated commands).
     public static func matchesStopPhrase(_ text: String, phrase: String) -> Bool {
         guard !text.contains("?") else { return false }
         let want = clean(phrase)
         guard !want.isEmpty else { return false }
         var said = clean(text)
         guard !said.isEmpty else { return false }
-        while said.count > want.count, stopEdges.contains(said[0]) { said.removeFirst() }
+        if let first = said.first, stopRejectLead.contains(first), !want.contains(first) { return false }
         while said.count > want.count, stopEdges.contains(said[said.count - 1]) { said.removeLast() }
-        return said == want
+        var trimmed = said
+        while trimmed.count > want.count, stopEdges.contains(trimmed[0]) { trimmed.removeFirst() }
+        if trimmed == want { return true }
+        if want.count >= 2, said.count > want.count, said.count <= want.count + 4, Array(said.suffix(want.count)) == want {
+            return true
+        }
+        return false
     }
 
     // MARK: when is a sentence over

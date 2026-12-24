@@ -289,20 +289,28 @@ import Testing
     }
 
     @Test func stopListeningPhraseMatching() {
-        // Default "Stop listening"
+        // Default "Stop listening" and natural lead/trail phrasing
         #expect(Words.matchesStopPhrase("Stop listening", phrase: "Stop listening"))
         #expect(Words.matchesStopPhrase("Okay, stop listening please.", phrase: "Stop listening"))
-        #expect(Words.matchesStopPhrase("hey stop listening now", phrase: "Stop listening"))
+        #expect(Words.matchesStopPhrase("All right, stop listening", phrase: "Stop listening"))
+        #expect(Words.matchesStopPhrase("Yeah, can you stop listening now", phrase: "Stop listening"))
+        #expect(Words.matchesStopPhrase("Hey Wiki, stop listening", phrase: "Stop listening"))
+        #expect(Words.matchesStopPhrase("Terp, stop listening please", phrase: "Stop listening"))
 
-        // Custom phrases (including ones that contain filler words like "okay" or "now")
+        // Custom phrases (including ones that contain filler words or single-word phrases like "Stop")
         #expect(Words.matchesStopPhrase("Bye Wiki", phrase: "Bye Wiki"))
         #expect(Words.matchesStopPhrase("please over and out thanks", phrase: "Over and out"))
         #expect(Words.matchesStopPhrase("Okay now", phrase: "Okay now"))
+        #expect(Words.matchesStopPhrase("Stop", phrase: "Stop"))
 
-        // Rejects questions, emergency "stop", unrelated sentences, and empty phrases
+        // Rejects questions, commands mentioning the phrase, unrelated sentences, and empty phrases
         #expect(!Words.matchesStopPhrase("Did it stop listening?", phrase: "Stop listening"))
+        #expect(!Words.matchesStopPhrase("Did it stop listening", phrase: "Stop listening"))
+        #expect(!Words.matchesStopPhrase("How do I stop listening", phrase: "Stop listening"))
         #expect(!Words.matchesStopPhrase("How do I stop listening to this podcast", phrase: "Stop listening"))
+        #expect(!Words.matchesStopPhrase("Write a note that says stop listening", phrase: "Stop listening"))
         #expect(!Words.matchesStopPhrase("Stop", phrase: "Stop listening"))
+        #expect(!Words.matchesStopPhrase("Please don't stop", phrase: "Stop"))
         #expect(!Words.matchesStopPhrase("Stop listening", phrase: ""))
         #expect(!Words.matchesStopPhrase("Stop listening", phrase: "   "))
     }
