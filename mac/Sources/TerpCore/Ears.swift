@@ -47,21 +47,38 @@ public final class Levels: @unchecked Sendable {
     }
 }
 
-/// Hears English on this Mac. No sound leaves it. The microphone is open between `start` and `stop`, and never otherwise.
+/// Hears English on this Mac, or through an external speech service when opted in. The microphone is open between `start` and `stop`, and never otherwise.
 public final class Ears: @unchecked Sendable {
+    public enum Engine: Equatable, Sendable {
+        case local
+        case grok(key: String)
+    }
+
     public let levels = Levels()
     /// Everything heard since the last `cut`, again and again while it grows.
     /// The number tells which `cut` it came after: what was on its way before the last one does not count any more.
     public var heard: @Sendable (String, Int) -> Void = { _, _ in }
     public var age: Int { lock.withLock { cuts } }
     public var broke: @Sendable (String) -> Void = { _ in }
+    public var engine: Engine {
+        get { lock.withLock { _engine } }
+        set {
+            lock.withLock {
+                _engine = newValue
+                if case .grok = newValue { hints = [] }
+            }
+        }
+    }
 
     private let lock = NSLock(), converting = NSLock()
-    private var engine: AVAudioEngine?, analyzer: SpeechAnalyzer?, feed: AsyncStream<AnalyzerInput>.Continuation?, reader: Task<Void, Never>?
+    private var _engine = Engine.local
+    private var audio: AVAudioEngine?, analyzer: SpeechAnalyzer?, feed: AsyncStream<AnalyzerInput>.Continuation?, reader: Task<Void, Never>?
+    private var grok: GrokSTT?, grokStart: CMTime?
     private var converter: AVAudioConverter?, format: AVAudioFormat?
     private struct Piece { let raw: String, text: String, start: CMTime, end: CMTime }          // as it was heard, and what of it was not dealt with yet
     private var kept: [Piece] = [], seen: [Piece] = [], from = CMTime.zero, hard = CMTime.zero, clock = CMTime.zero, told = CMTime.zero, _muted = false, cuts = 0
     private var line: Task<Void, Never>?, watch: NSObjectProtocol?, hints: [String] = []
+    var storedHints: [String] { lock.withLock { hints } }
     public var muted: Bool { get { lock.withLock { _muted } } set { lock.withLock { _muted = newValue }; if newValue { levels.rest() } } }
 
     public init() {}
@@ -80,21 +97,82 @@ public final class Ears: @unchecked Sendable {
     }
 
     private func listen() async throws -> AVAudioFormat {
-        try await Self.prepare()
-        guard let l = await Self.locale() else { throw Down("English speech is not available on this Mac.") }
-        let t = SpeechTranscriber(locale: l, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
-        let a = SpeechAnalyzer(modules: [t], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
-        guard let f = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [t]) else { throw Down("The speech model did not load.") }
-        try? await a.setContext(Self.context(lock.withLock { hints }))
-        try await a.prepareToAnalyze(in: f)
-        let (stream, put) = AsyncStream<AnalyzerInput>.makeStream()
-        lock.withLock { analyzer = a; feed = put; format = f; kept = []; seen = []; from = .zero; hard = .zero; clock = .zero; told = .zero }
-        reader = Task { [weak self] in
-            do { for try await r in t.results { self?.got(String(r.text.characters), r.range, r.isFinal) } }
-            catch is CancellationError {} catch { self?.broke("I stopped hearing you. Try again.") }
+        switch lock.withLock({ _engine }) {
+        case .local:
+            try await Self.prepare()
+            guard let l = await Self.locale() else { throw Down("English speech is not available on this Mac.") }
+            let t = SpeechTranscriber(locale: l, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
+            let a = SpeechAnalyzer(modules: [t], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
+            guard let f = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [t]) else { throw Down("The speech model did not load.") }
+            try? await a.setContext(Self.context(lock.withLock { hints }))
+            try await a.prepareToAnalyze(in: f)
+            let (stream, put) = AsyncStream<AnalyzerInput>.makeStream()
+            lock.withLock { analyzer = a; feed = put; grok = nil; grokStart = nil; format = f; kept = []; seen = []; from = .zero; hard = .zero; clock = .zero; told = .zero }
+            reader = Task { [weak self] in
+                do { for try await r in t.results { self?.got(String(r.text.characters), r.range, r.isFinal) } }
+                catch is CancellationError {} catch { self?.broke("I stopped hearing you. Try again.") }
+            }
+            try await a.start(inputSequence: stream)
+            return f
+        case .grok(let key):
+            guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw Down("Add your xAI API key in Settings, or switch speech recognition to On this Mac.")
+            }
+            let client = GrokSTT(key: key)
+            client.onTranscript = { [weak self] t in self?.got(t) }
+            client.onError = { [weak self] msg in self?.broke(msg) }
+            try await client.connect()
+            let f = GrokSTT.audioFormat
+            lock.withLock { analyzer = nil; feed = nil; grok = client; grokStart = nil; format = f; kept = []; seen = []; from = .zero; hard = .zero; clock = .zero; told = .zero }
+            return f
         }
-        try await a.start(inputSequence: stream)
-        return f
+    }
+
+    private static let attach: Set<Character> = [",", ".", "!", "?", ";", ":", "'", "’", ")", "]"]
+    static func join(_ parts: [String]) -> String {
+        var out = ""
+        for part in parts where !part.isEmpty {
+            if out.isEmpty {
+                out = part
+            } else if out.last?.isWhitespace == true || part.first?.isWhitespace == true || (part.first.map { attach.contains($0) } == true) {
+                out += part
+            } else {
+                out += " " + part
+            }
+        }
+        return out
+    }
+
+    func advanceClock(seconds: Double) {
+        lock.withLock { clock = clock + CMTime(seconds: seconds, preferredTimescale: 1000) }
+    }
+
+    func got(_ t: GrokSTT.Transcript) {
+        let trimmed = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let done = t.isFinal || t.speechFinal
+        guard !trimmed.isEmpty else {
+            if done { lock.withLock { grokStart = nil } }
+            return
+        }
+        let range: CMTimeRange = lock.withLock {
+            let now = clock
+            let start: CMTime
+            if let s = t.start {
+                start = CMTime(seconds: max(0, s), preferredTimescale: 1000)
+            } else {
+                if grokStart == nil { grokStart = now }
+                start = grokStart!
+            }
+            let end: CMTime
+            if let e = t.end {
+                end = max(start, CMTime(seconds: max(0, e), preferredTimescale: 1000))
+            } else {
+                end = max(start, now)
+            }
+            if done { grokStart = nil }
+            return CMTimeRange(start: start, end: end)
+        }
+        got(trimmed, range, done)
     }
 
     func got(_ raw: String, _ range: CMTimeRange, _ final: Bool) {
@@ -105,7 +183,7 @@ public final class Ears: @unchecked Sendable {
             told = max(told, range.end)
             let piece = Piece(raw: raw, text: text, start: range.start, end: range.end)
             seen.append(piece); if seen.count > 400 { seen.removeFirst(200) }
-            let now = (kept.map(\.text).joined() + text).flat
+            let now = Self.join(kept.map(\.text) + [text]).flat
             if final { kept.append(piece) }
             return (now, cuts)
         }
@@ -143,7 +221,7 @@ public final class Ears: @unchecked Sendable {
             kept = place == nil ? [] : kept.compactMap { p in left(p.raw, p.start, p.end, true).map { Piece(raw: p.raw, text: $0, start: p.start, end: p.end) } }
             if let i = seen.lastIndex(where: { $0.end <= from }), i > 0 { seen.removeFirst(i) }
             if question { hard = from }
-            return (analyzer, min(from, clock), kept.map(\.text).joined().flat, cuts)
+            return (analyzer, min(from, clock), Self.join(kept.map(\.text)).flat, cuts)
         }
         let more = rest.isEmpty ? "" : Words.mend(rest)
         if tell, !more.isEmpty { heard(more, age) }
@@ -151,9 +229,13 @@ public final class Ears: @unchecked Sendable {
         return more
     }
 
-    /// Names on the screen and of the apps here, so that they are written the way they are spelled. They stay on this Mac.
+    /// Names on the screen and of the apps here, so that they are written the way they are spelled. They stay on this Mac and are never sent to external STT providers.
     public func expect(_ names: [String]) {
-        let a = lock.withLock { () -> SpeechAnalyzer? in hints = names; return analyzer }
+        let a = lock.withLock { () -> SpeechAnalyzer? in
+            guard _engine == .local else { hints = []; return nil }
+            hints = names
+            return analyzer
+        }
         guard let a else { return }
         Task { try? await a.setContext(Self.context(names)) }
     }
@@ -164,14 +246,15 @@ public final class Ears: @unchecked Sendable {
     }
 
     private func take(_ b: AVAudioPCMBuffer) {
-        guard let (f, put) = lock.withLock({ format.flatMap { f in feed.map { (f, $0) } } }) else { return }
+        let (f, put, remote) = lock.withLock { (format, feed, grok) }
+        guard let f, put != nil || remote != nil else { return }
         let quiet = muted
         if !quiet, let c = b.floatChannelData { levels.take(UnsafeBufferPointer(start: c[0], count: Int(b.frameLength)), rate: b.format.sampleRate) }
         guard !quiet else { return }
         converting.lock(); defer { converting.unlock() }
         var out = b
         if b.format != f {
-            if converter?.inputFormat != b.format { converter = AVAudioConverter(from: b.format, to: f); converter?.primeMethod = .none }
+            if converter?.inputFormat != b.format || converter?.outputFormat != f { converter = AVAudioConverter(from: b.format, to: f); converter?.primeMethod = .none }
             guard let c = converter, let made = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: AVAudioFrameCount(Double(b.frameLength) * f.sampleRate / b.format.sampleRate) + 32) else { return }
             var given = false
             c.convert(to: made, error: nil) { _, s in if given { s.pointee = .noDataNow; return nil }; given = true; s.pointee = .haveData; return b }
@@ -179,7 +262,12 @@ public final class Ears: @unchecked Sendable {
         }
         guard out.frameLength > 0 else { return }
         lock.withLock { clock = clock + CMTime(value: CMTimeValue(out.frameLength), timescale: CMTimeScale(f.sampleRate)) }
-        put.yield(AnalyzerInput(buffer: out))
+        if let put {
+            put.yield(AnalyzerInput(buffer: out))
+        } else if let remote, let ch = out.int16ChannelData {
+            let bytes = Int(out.frameLength) * MemoryLayout<Int16>.size * Int(f.channelCount)
+            remote.sendPCM(Data(bytes: ch[0], count: bytes))
+        }
     }
 
     // Opening and closing take their turns, in the order they were asked for: a quick double tap must not open twice, or leave the microphone on.
@@ -199,14 +287,14 @@ public final class Ears: @unchecked Sendable {
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw Down("Allow the microphone in System Settings, Privacy & Security, then try again.") }
         _ = try await listen()
         let e = AVAudioEngine()
-        engine = e
+        audio = e
         try tap(e)
         // Headphones in or out, another microphone, a call that takes over: the engine stops by itself then, and nobody would notice.
         watch = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: nil) { [weak self] _ in self?.again(e) }
     }
     private func again(_ e: AVAudioEngine) {
         _ = inTurn {
-            guard self.engine === e else { return }
+            guard self.audio === e else { return }
             for wait in [0.1, 0.4, 1.0] {
                 try? await Task.sleep(for: .seconds(wait))
                 e.inputNode.removeTap(onBus: 0); e.stop()
@@ -245,11 +333,16 @@ public final class Ears: @unchecked Sendable {
     private func end() async {
         if let watch { NotificationCenter.default.removeObserver(watch) }
         watch = nil
-        engine?.inputNode.removeTap(onBus: 0); engine?.stop(); engine = nil
-        let (a, p) = lock.withLock { let x = (analyzer, feed); analyzer = nil; feed = nil; kept = []; seen = []; return x }
+        audio?.inputNode.removeTap(onBus: 0); audio?.stop(); audio = nil
+        let (a, p, g) = lock.withLock {
+            let x = (analyzer, feed, grok)
+            analyzer = nil; feed = nil; grok = nil; grokStart = nil; format = nil; kept = []; seen = []
+            return x
+        }
         p?.finish()
         reader?.cancel(); reader = nil
         await a?.cancelAndFinishNow()
+        g?.close()
         converting.withLock { converter = nil }
         levels.rest()
     }

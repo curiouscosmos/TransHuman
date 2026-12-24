@@ -39,6 +39,11 @@ struct Preferences: Codable, Equatable {
     var brain = BrainKind.apple
     var chatgptModel = "", claudeModel = "claude-sonnet-5-6", thinkerModel = "claude-opus-5-6", geminiModel = "gemini-4-hydrogen-low", geminiThinker = "gemini-4-neon-medium", serverAddress = "http://127.0.0.1:11434/v1", serverModel = "", serverSees = false, serverThinks = false
     var speaks = true, voice = ""
+    var sttMode = SpeechMode.local
+    var sttProvider = ExternalSpeechProvider.grok
+    var ttsMode = SpeechMode.local
+    var ttsProvider = ExternalSpeechProvider.grok
+    var grokVoice = "eve"
     var shortcut = 0
     var bar = false                     // stays on screen while Terp is asleep
     var spot: Spot?                     // where the user dragged it
@@ -51,7 +56,8 @@ struct Preferences: Codable, Equatable {
         let c = try d.container(keyedBy: CodingKeys.self)
         func get<T: Decodable>(_ k: CodingKeys, _ v: inout T) { if let x = try? c.decode(T.self, forKey: k) { v = x } }
         get(.ready, &ready); get(.brain, &brain); get(.chatgptModel, &chatgptModel); get(.claudeModel, &claudeModel); get(.thinkerModel, &thinkerModel); get(.geminiModel, &geminiModel); get(.geminiThinker, &geminiThinker); get(.serverAddress, &serverAddress); get(.serverModel, &serverModel); get(.serverSees, &serverSees); get(.serverThinks, &serverThinks)
-        get(.speaks, &speaks); get(.voice, &voice); get(.shortcut, &shortcut); get(.bar, &bar); get(.spot, &spot); get(.pointer, &pointer); get(.recorded, &recorded); get(.pictures, &pictures)
+        get(.speaks, &speaks); get(.voice, &voice); get(.sttMode, &sttMode); get(.sttProvider, &sttProvider); get(.ttsMode, &ttsMode); get(.ttsProvider, &ttsProvider); get(.grokVoice, &grokVoice)
+        get(.shortcut, &shortcut); get(.bar, &bar); get(.spot, &spot); get(.pointer, &pointer); get(.recorded, &recorded); get(.pictures, &pictures)
     }
 }
 
@@ -101,11 +107,37 @@ final class Shortcut {
     }
 }
 
-/// macOS's own voice, made on this Mac.
-@MainActor final class Voice: NSObject, AVSpeechSynthesizerDelegate {
+/// Spoken replies, made on this Mac or through an external voice service (Grok).
+@MainActor final class Voice: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+    enum Mode: Equatable {
+        case local(voice: String)
+        case grok(voice: String, key: String)
+    }
+
     private let mouth = AVSpeechSynthesizer()
     var changed: (Bool) -> Void = { _ in }
+    var onError: (String) -> Void = { _ in }
+    var fallbackVoice = ""
+
+    private var active = false
     private var queued: [ObjectIdentifier] = [], last = Date.distantPast
+    private var said: [ObjectIdentifier: AVSpeechUtterance] = [:]
+    private var localWaiters: [ObjectIdentifier: CheckedContinuation<Void, Never>] = [:]
+
+    private struct GrokItem {
+        let id = UUID()
+        let text: String
+        let voice: String
+        let key: String
+        let fallback: String?
+        var task: Task<Data, Error>?
+    }
+    private var grokQueue: [GrokItem] = []
+    private var player: AVAudioPlayer?
+    private var playDone: CheckedContinuation<Void, Never>?
+    private var playbackLoop: Task<Void, Never>?
+    private var generation = 0
+
     override init() { super.init(); mouth.delegate = self }
 
     static var all: [AVSpeechSynthesisVoice] {
@@ -116,14 +148,44 @@ final class Shortcut {
         AVSpeechSynthesisVoice(identifier: id) ?? all.first { $0.quality != .default } ?? AVSpeechSynthesisVoice(language: "en-US")
     }
     private static let marks = Rule(#"[*_`#]+"#), links = Rule(#"https?://\S+"#)
+
     /// Several in a row are spoken one after the other.
-    func say(_ text: String, voice: String) {
-        let u = AVSpeechUtterance(string: Self.marks.replace(Self.links.replace(text, "a link"), ""))
+    func say(_ text: String, mode: Mode, fallback: Bool = true) {
+        let cleaned = Self.marks.replace(Self.links.replace(text, "a link"), "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        switch mode {
+        case .local(let voice):
+            _ = speakLocal(cleaned, voice: voice)
+        case .grok(let voice, let key):
+            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedKey.isEmpty {
+                onError("Add your xAI API key in Settings, or switch Voice service to On this Mac.")
+                if fallback { _ = speakLocal(cleaned, voice: fallbackVoice) }
+                return
+            }
+            let parts = GrokTTS.chunks(cleaned)
+            guard !parts.isEmpty else { return }
+            let localFallback = fallback ? fallbackVoice : nil
+            for part in parts {
+                grokQueue.append(GrokItem(text: part, voice: voice, key: trimmedKey, fallback: localFallback))
+            }
+            startPrefetches()
+            syncActive()
+            if playbackLoop == nil {
+                playbackLoop = Task { @MainActor [weak self] in
+                    await self?.drainGrok()
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func speakLocal(_ text: String, voice: String) -> ObjectIdentifier {
+        let u = AVSpeechUtterance(string: text)
         u.voice = Self.best(voice); u.rate = 0.52; u.postUtteranceDelay = 0
-        guard !u.speechString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let id = ObjectIdentifier(u), long = 12 + Double(u.speechString.count) * 0.13
         said[id] = u; queued.append(id)
-        if queued.count == 1 { changed(true) }
+        syncActive()
         mouth.speak(u)
         // Should the voice never report back, Terp must not stay deaf for ever.
         last = max(last, Date()).addingTimeInterval(long)
@@ -133,13 +195,144 @@ final class Shortcut {
             for _ in 0..<600 where queued.contains(id) && mouth.isSpeaking { try? await Task.sleep(for: .seconds(1)) }          // only a slow voice
             over(id)
         }
+        return id
     }
-    private var said: [ObjectIdentifier: AVSpeechUtterance] = [:]
+
+    private func speakLocalAndWait(_ text: String, voice: String, gen: Int) async {
+        guard gen == generation else { return }
+        let id = speakLocal(text, voice: voice)
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            if !queued.contains(id) || gen != generation {
+                c.resume()
+            } else {
+                localWaiters[id] = c
+            }
+        }
+    }
+
+    /// Prefetches up to 2 queued Grok TTS chunks in parallel so consecutive sentences play back-to-back.
+    private func startPrefetches() {
+        var inFlight = grokQueue.filter { $0.task != nil }.count
+        for i in grokQueue.indices where inFlight < 2 {
+            guard grokQueue[i].task == nil else { continue }
+            let text = grokQueue[i].text, voice = grokQueue[i].voice, key = grokQueue[i].key
+            grokQueue[i].task = Task.detached {
+                try await GrokTTS.synthesize(text, voice: voice, key: key)
+            }
+            inFlight += 1
+        }
+    }
+
+    private func drainGrok() async {
+        while !grokQueue.isEmpty {
+            let gen = generation
+            startPrefetches()
+            guard let task = grokQueue[0].task else { break }
+            let item = grokQueue[0]
+            do {
+                let data = try await task.value
+                guard gen == generation, !Task.isCancelled else { return }
+                if grokQueue.first?.id == item.id { grokQueue.removeFirst() }
+                startPrefetches()
+                let played = await playMP3(data, gen: gen)
+                if !played, gen == generation, !Task.isCancelled {
+                    onError("Could not play xAI audio.")
+                    if let fb = item.fallback { await speakLocalAndWait(item.text, voice: fb, gen: gen) }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard gen == generation, !Task.isCancelled else { return }
+                if grokQueue.first?.id == item.id { grokQueue.removeFirst() }
+                startPrefetches()
+                onError((error as? Down)?.description ?? "xAI voice failed.")
+                if let fb = item.fallback { await speakLocalAndWait(item.text, voice: fb, gen: gen) }
+            }
+        }
+        playbackLoop = nil
+        syncActive()
+    }
+
+    private func playMP3(_ data: Data, gen: Int) async -> Bool {
+        guard gen == generation, let p = try? AVAudioPlayer(data: data) else { return false }
+        p.delegate = self
+        p.prepareToPlay()
+        guard p.play() else { return false }
+        player = p
+        let limit = max(15.0, p.duration + 10.0)
+        let watchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(limit))
+            guard let self, self.player === p else { return }
+            self.finishPlayer(p)
+        }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            if self.player !== p || gen != self.generation {
+                c.resume()
+            } else {
+                self.playDone = c
+            }
+        }
+        watchdog.cancel()
+        return true
+    }
+
+    private func finishPlayer(_ finished: AVAudioPlayer) {
+        guard player === finished else { return }
+        finished.stop()
+        finished.delegate = nil
+        player = nil
+        let done = playDone
+        playDone = nil
+        done?.resume()
+    }
+
+    private func syncActive() {
+        let busy = !queued.isEmpty || !grokQueue.isEmpty || player != nil || playbackLoop != nil
+        if busy != active {
+            active = busy
+            changed(active)
+        }
+    }
+
     /// Silent at once. Says so only if there was something to end, because Terp listens anew after speaking.
-    func hush() { guard !queued.isEmpty else { return }; queued = []; said = [:]; last = .distantPast; mouth.stopSpeaking(at: .immediate); changed(false) }
-    private func over(_ id: ObjectIdentifier) { guard let i = queued.firstIndex(of: id) else { return }; queued.remove(at: i); said[id] = nil; if queued.isEmpty { last = .distantPast; changed(false) } }
+    func hush() {
+        let wasActive = active
+        guard wasActive || !queued.isEmpty || !grokQueue.isEmpty || player != nil || playbackLoop != nil else { return }
+        generation += 1
+        for item in grokQueue { item.task?.cancel() }
+        grokQueue = []
+        playbackLoop?.cancel()
+        playbackLoop = nil
+        if let p = player {
+            p.stop()
+            p.delegate = nil
+            player = nil
+        }
+        if let done = playDone {
+            playDone = nil
+            done.resume()
+        }
+        let waiters = localWaiters.values
+        localWaiters = [:]
+        queued = []; said = [:]; last = .distantPast
+        mouth.stopSpeaking(at: .immediate)
+        for w in waiters { w.resume() }
+        active = false
+        if wasActive { changed(false) }
+    }
+
+    private func over(_ id: ObjectIdentifier) {
+        guard let i = queued.firstIndex(of: id) else { return }
+        queued.remove(at: i); said[id] = nil
+        if let w = localWaiters.removeValue(forKey: id) { w.resume() }
+        if queued.isEmpty { last = .distantPast }
+        syncActive()
+    }
+
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { let id = ObjectIdentifier(u); Task { @MainActor in self.over(id) } }
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { let id = ObjectIdentifier(u); Task { @MainActor in self.over(id) } }
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) { Task { @MainActor in self.finishPlayer(player) } }
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) { Task { @MainActor in self.finishPlayer(player) } }
 }
 
 /// What macOS has to allow, and how to ask for it.

@@ -34,6 +34,7 @@ import TerpCore
     private(set) var privates: [Shut]
     var prefs: Preferences { didSet { if prefs != oldValue { store.save("settings", prefs); applied(oldValue) } } }
     private(set) var shortcutTaken = false
+    private(set) var speechError: String?
     let permits = Permits(), overlay = Overlay()
     var levels: Levels { ears.levels }
     /// Open the main window, on this page.
@@ -89,6 +90,8 @@ import TerpCore
     @ObservationIgnored private var looking = false              // at what is waited for
     @ObservationIgnored private var lookedAt = Date.distantPast
     @ObservationIgnored private var locked = false
+    @ObservationIgnored private var xaiKey = ""
+    @ObservationIgnored private var xaiLoaded = false
     private(set) var streamed = ""                               // of an answer that is still being written
 
     /// `only`: it looks at the windows of this one program and no others.
@@ -109,10 +112,20 @@ import TerpCore
         pilot.room = { [weak self] w in await MainActor.run { self.map { $0.watches.count < 12 || $0.watches.contains { $0.same(as: w) } } ?? false } }
         ears.heard = { [weak self] t, age in Task { @MainActor in if age == self?.ears.age { self?.hear(t) } } }
         ears.broke = { [weak self] why in Task { @MainActor in self?.hangUp(); self?.tell(why, bad: true) } }
+        voice.fallbackVoice = prefs.voice
         voice.changed = { [weak self] on in self?.sounding(on) }
+        voice.onError = { [weak self] why in
+            guard let self else { return }
+            self.speechError = why
+            if self.sub.isEmpty { self.sub = why }
+        }
         key.down = { [weak self] in Task { @MainActor in self?.keyDown() } }
         key.up = { [weak self] in Task { @MainActor in self?.keyUp() } }
         overlay.pointer = prefs.pointer; overlay.recorded = prefs.recorded
+        syncEars()
+        if prefs.sttMode == .external || prefs.ttsMode == .external {
+            Task { [weak self] in await self?.ensureXAIKey() }
+        }
         beat()
     }
     /// Twenty times a second while something goes on, twice while Terp sleeps.
@@ -160,9 +173,66 @@ import TerpCore
         // What was said to one brain is not passed on to another.
         if prefs.brain != old.brain || prefs.serverAddress != old.serverAddress { talk = [] }
         if old.speaks && !prefs.speaks { voice.hush() }          // also in the middle of a sentence
+        voice.fallbackVoice = prefs.voice
+        if prefs.ttsMode != old.ttsMode || prefs.ttsProvider != old.ttsProvider || prefs.grokVoice != old.grokVoice {
+            voice.hush()
+            speechError = nil
+            if prefs.ttsMode == .external && !xaiLoaded { Task { await ensureXAIKey() } }
+        }
+        if prefs.sttMode != old.sttMode || prefs.sttProvider != old.sttProvider {
+            if open || opening { hangUp() }
+            syncEars()
+            if prefs.sttMode == .external && !xaiLoaded { Task { await ensureXAIKey() } }
+        }
         if prefs.shortcut != old.shortcut { shortcutTaken = !key.use(prefs.shortcut) }
         overlay.pointer = prefs.pointer; overlay.recorded = prefs.recorded
         brains.use(prefs)
+    }
+
+    private func syncEars() {
+        switch prefs.sttMode {
+        case .local:
+            ears.engine = .local
+        case .external:
+            switch prefs.sttProvider {
+            case .grok:
+                ears.engine = .grok(key: xaiKey)
+            }
+        }
+    }
+
+    private func ensureXAIKey() async {
+        let key = await Task.detached { Keychain.get(ExternalSpeechProvider.grok.keychainAccount) }.value
+        xaiKey = key
+        xaiLoaded = true
+        syncEars()
+    }
+
+    func renewSpeech() {
+        speechError = nil
+        Task {
+            await ensureXAIKey()
+            if (open || opening), prefs.sttMode == .external { hangUp() }
+        }
+    }
+
+    func refreshGrokVoices() async -> Result<[GrokVoice], Error> {
+        await ensureXAIKey()
+        let key = xaiKey
+        do {
+            let list = try await Task.detached { try await GrokTTS.voices(key: key) }.value
+            speechError = nil
+            return .success(list)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    func testGrokSpeech() async -> String? {
+        switch await refreshGrokVoices() {
+        case .success: return nil
+        case .failure(let error): return (error as? Down)?.description ?? "That did not work."
+        }
     }
     private func refresh() {
         alarms = services.alarms; notes = services.notes; routines = services.routines
@@ -206,10 +276,13 @@ import TerpCore
         guard prefs.ready else { return show("home") }          // first choose what Terp may do, and who thinks
         opening = true; endAfter = false; settling = false; failed = false; typing = false
         round += 1
-        let mine = round, start = ears.open()
+        let mine = round
         if phase == .asleep { phase = .opening; put("One moment") }
         Task {
-            let got = await start.value
+            if prefs.sttMode == .external && !xaiLoaded { await ensureXAIKey() }
+            guard mine == round else { return }
+            syncEars()
+            let got = await ears.open().value
             guard mine == round else { return }             // ended or opened again meanwhile
             do {
                 try got.get()
@@ -227,8 +300,9 @@ import TerpCore
         }
     }
 
-    /// Names that may be said next, so that they are written as they are spelled: apps, routines, and what the buttons in front are called. Never what stands in a field.
+    /// Names that may be said next, so that they are written as they are spelled: apps, routines, and what the buttons in front are called. Never what stands in a field, and never sent to external STT providers.
     private func names() {
+        guard prefs.sttMode == .local else { return }
         let desktop = desktop, ears = ears, own = routines.map(\.name)
         Task.detached {
             let s = desktop.current()?.twin(); try? s?.read()          // a job may be reading the same window
@@ -525,8 +599,43 @@ import TerpCore
 
     private func put(_ l: String, _ s: String = "") { line = l; sub = s; yours = false; took = ""; shownAt = Date() }
     private func tell(_ text: String, bad: Bool = false, aloud: Bool = true) { failed = bad; put(text); if aloud { speak(text) } }
-    private func speak(_ t: String) { if prefs.speaks && !quiet { voice.say(t, voice: prefs.voice) } }
-    func sample(_ id: String) { voice.hush(); voice.say("Hi, this is how I sound.", voice: id) }
+    private func voiceMode(id: String? = nil) -> Voice.Mode {
+        switch prefs.ttsMode {
+        case .local:
+            return .local(voice: id ?? prefs.voice)
+        case .external:
+            switch prefs.ttsProvider {
+            case .grok:
+                return .grok(voice: id ?? prefs.grokVoice, key: xaiKey)
+            }
+        }
+    }
+    private func speak(_ t: String) {
+        guard prefs.speaks && !quiet else { return }
+        if prefs.ttsMode == .external && !xaiLoaded {
+            Task {
+                await ensureXAIKey()
+                if self.prefs.speaks && !self.quiet {
+                    self.voice.say(t, mode: self.voiceMode(), fallback: true)
+                }
+            }
+            return
+        }
+        voice.say(t, mode: voiceMode(), fallback: true)
+    }
+    func sample(_ id: String) {
+        voice.hush()
+        speechError = nil
+        switch prefs.ttsMode {
+        case .local:
+            voice.say("Hi, this is how I sound.", mode: .local(voice: id), fallback: false)
+        case .external:
+            Task {
+                await ensureXAIKey()
+                self.voice.say("Hi, this is how I sound.", mode: self.voiceMode(id: id), fallback: false)
+            }
+        }
+    }
 
     @ObservationIgnored private var late: [String] = []
     private func ring(_ a: Alarm) {

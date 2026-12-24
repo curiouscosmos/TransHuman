@@ -4,12 +4,15 @@ import SwiftUI
 import TerpCore
 
 private struct Line<Right: View>: View {
-    var title: String, about = ""
+    var title: String, about = "", badge = false
     @ViewBuilder var right: Right
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.system(size: 15, weight: .medium))
+                HStack(spacing: 8) {
+                    Text(title).font(.system(size: 15, weight: .medium))
+                    if badge { Label("Private", systemImage: "lock.fill").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Look.lime) }
+                }
                 if !about.isEmpty { Text(about).font(.system(size: 13)).foregroundStyle(Look.dim).lineSpacing(2).fixedSize(horizontal: false, vertical: true) }
             }
             Spacer(minLength: 12)
@@ -22,6 +25,26 @@ struct SettingsPage: View {
     @Bindable var terp: Assistant
     @State private var login = SMAppService.mainApp.status == .enabled
     @State private var voices: [AVSpeechSynthesisVoice] = []
+    @State private var grokVoices: [GrokVoice] = GrokVoice.defaults
+    @State private var xaiKey = ""
+    @State private var xaiSaved = false
+    @State private var testingXAI = false
+    @State private var refreshingVoices = false
+    @State private var xaiResult: (Bool, String)?
+
+    private var usesGrokSpeech: Bool {
+        (terp.prefs.sttMode == .external && terp.prefs.sttProvider == .grok)
+            || (terp.prefs.ttsMode == .external && terp.prefs.ttsProvider == .grok)
+    }
+    private var offeredGrokVoices: [GrokVoice] {
+        let current = terp.prefs.grokVoice
+        if current.isEmpty || grokVoices.contains(where: { $0.id == current }) { return grokVoices }
+        return grokVoices + [GrokVoice(id: current, name: current.capital)]
+    }
+    private var currentGrokVoice: GrokVoice? {
+        offeredGrokVoices.first { $0.id == terp.prefs.grokVoice } ?? offeredGrokVoices.first
+    }
+
     var body: some View {
         Page(title: "Settings") {
             Heading(text: "Brain").padding(.top, -26)
@@ -31,12 +54,114 @@ struct SettingsPage: View {
                 Line(title: "Shortcut", about: terp.shortcutTaken ? "Another app uses this one. Choose a different one." : "Works in every app. Tap to talk, or hold it while you speak.") {
                     Picker("Shortcut", selection: $terp.prefs.shortcut) { ForEach(Shortcut.choices.indices, id: \.self) { Text(Shortcut.choices[$0].name).tag($0) } }.labelsHidden().fixedSize()
                 }
+                Line(
+                    title: "Speech recognition",
+                    about: terp.prefs.sttMode == .local ? "Speech becomes text on this Mac." : terp.prefs.sttProvider.sttNotice,
+                    badge: terp.prefs.sttMode == .local
+                ) {
+                    Picker("Speech recognition", selection: $terp.prefs.sttMode) {
+                        ForEach(SpeechMode.allCases) { Text($0.title).tag($0) }
+                    }.labelsHidden().fixedSize()
+                }
+                if terp.prefs.sttMode == .external {
+                    Line(title: "Recognition provider", about: "Which external service turns your speech into text.") {
+                        Picker("Recognition provider", selection: $terp.prefs.sttProvider) {
+                            ForEach(ExternalSpeechProvider.allCases) { Text($0.title).tag($0) }
+                        }.labelsHidden().fixedSize()
+                    }
+                }
                 Line(title: "Answer out loud", about: "The speaker button on the bar does the same.") { Toggle("Answer out loud", isOn: $terp.prefs.speaks).labelsHidden().toggleStyle(Switch()) }
                 if terp.prefs.speaks {
-                    Line(title: "Voice", about: "Better ones are free in System Settings, Accessibility, Spoken Content.") {
-                        Picker("Voice", selection: Binding(get: { Voice.best(terp.prefs.voice)?.identifier ?? "" }, set: { terp.prefs.voice = $0; terp.sample($0) })) {
-                            ForEach(voices, id: \.identifier) { Text($0.name).tag($0.identifier) }
+                    Line(
+                        title: "Voice service",
+                        about: terp.prefs.ttsMode == .local ? "Spoken replies are made on this Mac." : terp.prefs.ttsProvider.ttsNotice,
+                        badge: terp.prefs.ttsMode == .local
+                    ) {
+                        Picker("Voice service", selection: $terp.prefs.ttsMode) {
+                            ForEach(SpeechMode.allCases) { Text($0.title).tag($0) }
                         }.labelsHidden().fixedSize()
+                    }
+                    if terp.prefs.ttsMode == .local {
+                        Line(title: "Voice", about: "Better ones are free in System Settings, Accessibility, Spoken Content.") {
+                            Picker("Voice", selection: Binding(get: { Voice.best(terp.prefs.voice)?.identifier ?? "" }, set: { terp.prefs.voice = $0; terp.sample($0) })) {
+                                ForEach(voices, id: \.identifier) { Text($0.name).tag($0.identifier) }
+                            }.labelsHidden().fixedSize()
+                        }
+                    } else {
+                        Line(title: "Voice provider", about: "Which external service turns replies into speech.") {
+                            Picker("Voice provider", selection: $terp.prefs.ttsProvider) {
+                                ForEach(ExternalSpeechProvider.allCases) { Text($0.title).tag($0) }
+                            }.labelsHidden().fixedSize()
+                        }
+                        Line(title: "Grok voice", about: currentGrokVoice?.about ?? "Pick a voice to hear a preview.") {
+                            HStack(spacing: 8) {
+                                Picker("Grok voice", selection: Binding(get: { terp.prefs.grokVoice }, set: { terp.prefs.grokVoice = $0; terp.sample($0) })) {
+                                    ForEach(offeredGrokVoices) { v in
+                                        Text(v.about.isEmpty ? v.name : "\(v.name) — \(v.about)").tag(v.id)
+                                    }
+                                }.labelsHidden().fixedSize()
+                                Button(refreshingVoices ? "Refreshing" : "Refresh") {
+                                    refreshingVoices = true; xaiResult = nil
+                                    Task {
+                                        defer { refreshingVoices = false }
+                                        switch await terp.refreshGrokVoices() {
+                                        case .success(let list):
+                                            grokVoices = list
+                                            xaiResult = (true, "Loaded \(list.count) voices.")
+                                        case .failure(let error):
+                                            xaiResult = (false, (error as? Down)?.description ?? "Could not load voices.")
+                                        }
+                                    }
+                                }.buttonStyle(Pill()).disabled(refreshingVoices || testingXAI)
+                            }
+                        }
+                    }
+                }
+                if usesGrokSpeech {
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("xAI API key").font(.system(size: 15, weight: .medium))
+                            Text("Stored in your macOS Keychain and shared by Grok speech recognition and voice.")
+                                .font(.system(size: 13)).foregroundStyle(Look.dim).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(spacing: 8) {
+                            Box(text: $xaiKey, hint: xaiSaved ? "Saved in your Keychain" : "Paste your xAI API key", secret: true)
+                                .accessibilityLabel("xAI API key")
+                            Button(xaiSaved && xaiKey.isEmpty ? "Remove" : "Save") {
+                                let k = xaiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if k.isEmpty && !xaiKey.isEmpty { xaiKey = ""; return }
+                                let account = ExternalSpeechProvider.grok.keychainAccount
+                                xaiResult = nil
+                                Task {
+                                    let done = await Task.detached { Keychain.set(account, k) }.value
+                                    if done {
+                                        xaiSaved = !k.isEmpty
+                                        xaiKey = ""
+                                        terp.renewSpeech()
+                                    } else {
+                                        xaiResult = (false, "macOS did not let me change the Keychain.")
+                                    }
+                                }
+                            }.buttonStyle(Pill()).disabled(xaiKey.isEmpty && !xaiSaved)
+                            Button(testingXAI ? "Testing" : "Test key") {
+                                testingXAI = true; xaiResult = nil
+                                Task {
+                                    defer { testingXAI = false }
+                                    switch await terp.refreshGrokVoices() {
+                                    case .success(let list):
+                                        grokVoices = list
+                                        xaiResult = (true, "It works. \(list.count) voices available.")
+                                    case .failure(let error):
+                                        xaiResult = (false, (error as? Down)?.description ?? "That did not work.")
+                                    }
+                                }
+                            }.buttonStyle(Pill()).disabled(testingXAI || refreshingVoices)
+                        }
+                        if let xaiResult {
+                            Text(xaiResult.1).font(.system(size: 13)).foregroundStyle(xaiResult.0 ? Look.lime : Look.red).fixedSize(horizontal: false, vertical: true)
+                        } else if let err = terp.speechError, !err.isEmpty {
+                            Text(err).font(.system(size: 13)).foregroundStyle(Look.red).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
@@ -58,6 +183,12 @@ struct SettingsPage: View {
                 .font(.system(size: 13)).foregroundStyle(Look.dim).lineSpacing(3).padding(.top, 14).padding(.horizontal, 2)
         }
         .onAppear { voices = Voice.all; terp.permits.look(); login = SMAppService.mainApp.status == .enabled }
+        .task(id: usesGrokSpeech) {
+            guard usesGrokSpeech else { return }
+            let account = ExternalSpeechProvider.grok.keychainAccount
+            let have = await Task.detached { !Keychain.get(account).isEmpty }.value
+            xaiSaved = have
+        }
     }
 }
 
@@ -91,7 +222,7 @@ struct Permissions: View {
     var body: some View {
         Block {
             row("Accessibility", "To read the buttons and text of the window in front, and press them.", terp.permits.hands) { terp.permits.askHands() }
-            row("Microphone", "Open only while you talk to Terp. Speech becomes text on this Mac.", terp.permits.mic) { terp.permits.askMic() }
+            row("Microphone", terp.prefs.sttMode == .external ? "Open only while you talk to Terp. Your audio is sent to xAI." : "Open only while you talk to Terp. Speech becomes text on this Mac.", terp.permits.mic) { terp.permits.askMic() }
             if all {
                 Line(title: "Pictures of windows", about: terp.prefs.brain == .apple ? "For games, drawings and apps without readable buttons. The brain on this Mac gets only the words in them." : "For games, drawings and apps without readable buttons. The picture goes to the brain you chose.") {
                     if terp.prefs.pictures && !terp.permits.picture { Button("Allow") { terp.permits.askPicture() }.buttonStyle(Pill()) }
