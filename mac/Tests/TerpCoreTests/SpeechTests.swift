@@ -314,4 +314,98 @@ import Testing
         #expect(!Words.matchesStopPhrase("Stop listening", phrase: ""))
         #expect(!Words.matchesStopPhrase("Stop listening", phrase: "   "))
     }
+
+    // MARK: - Silence gating (VAD) & TTS-playback gating
+
+    @Test func speechGateSuppressesSilenceAndFlushesPreRollOnSpeech() {
+        var gate = SpeechGate(minThreshold: 0.010, noiseMultiplier: 2.5, hysteresis: 0.7, hangoverSeconds: 0.75, preRollBytes: 6, initialNoiseFloor: 0.004)
+        let s1 = Data([1, 2, 3, 4])
+        let s2 = Data([5, 6, 7, 8])
+        let voice = Data([9, 10, 11, 12])
+
+        // Quiet chunks stay gated and only populate the bounded 6-byte pre-roll buffer
+        let d1 = gate.process(pcm: s1, rms: 0.002, duration: 0.1, playbackActive: false)
+        #expect(d1 == .init(send: Data(), didClose: false))
+        #expect(!gate.isOpen)
+
+        let d2 = gate.process(pcm: s2, rms: 0.003, duration: 0.1, playbackActive: false)
+        #expect(d2 == .init(send: Data(), didClose: false))
+        #expect(!gate.isOpen)
+
+        // Speech onset opens the gate and prepends the last 6 bytes of pre-roll ([3,4,5,6,7,8]) ahead of voice
+        let d3 = gate.process(pcm: voice, rms: 0.05, duration: 0.1, playbackActive: false)
+        #expect(gate.isOpen)
+        #expect(d3 == .init(send: Data([3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), didClose: false))
+    }
+
+    @Test func speechGateHangoverClosesAfterTrailingSilence() {
+        var gate = SpeechGate(minThreshold: 0.010, noiseMultiplier: 2.5, hysteresis: 0.7, hangoverSeconds: 0.75, preRollBytes: 4, initialNoiseFloor: 0.004)
+        let chunk = Data([1, 2, 3, 4])
+
+        // Open gate with speech
+        _ = gate.process(pcm: chunk, rms: 0.06, duration: 0.1, playbackActive: false)
+        #expect(gate.isOpen)
+
+        // 0.7s of silence stays open so server endpointing (400ms) can finalize
+        for _ in 0..<7 {
+            let d = gate.process(pcm: chunk, rms: 0.001, duration: 0.1, playbackActive: false)
+            #expect(gate.isOpen)
+            #expect(d == .init(send: chunk, didClose: false))
+        }
+
+        // At 0.8s of silence, gate transitions open -> closed with didClose = true
+        let closing = gate.process(pcm: chunk, rms: 0.001, duration: 0.1, playbackActive: false)
+        #expect(!gate.isOpen)
+        #expect(closing == .init(send: chunk, didClose: true))
+
+        // Subsequent silence transmits zero bytes
+        let quiet = gate.process(pcm: chunk, rms: 0.001, duration: 0.1, playbackActive: false)
+        #expect(!gate.isOpen)
+        #expect(quiet == .init(send: Data(), didClose: false))
+    }
+
+    @Test func speechGateDropsAudioDuringTTSPlaybackAndClearsPreRoll() {
+        var gate = SpeechGate(minThreshold: 0.010, noiseMultiplier: 2.5, hysteresis: 0.7, hangoverSeconds: 0.75, preRollBytes: 8, initialNoiseFloor: 0.004)
+        let pre = Data([1, 2, 3, 4])
+        let ttsEcho = Data([99, 99, 99, 99])
+        let userVoice = Data([7, 8, 9, 10])
+
+        // Open gate first
+        _ = gate.process(pcm: pre, rms: 0.05, duration: 0.1, playbackActive: false)
+        #expect(gate.isOpen)
+
+        // Loud TTS playback starts -> gate closes immediately with didClose = true and sends nothing
+        let d1 = gate.process(pcm: ttsEcho, rms: 0.25, duration: 0.1, playbackActive: true)
+        #expect(!gate.isOpen)
+        #expect(d1 == .init(send: Data(), didClose: true))
+
+        // Continued loud TTS playback sends nothing and does not populate pre-roll
+        let d2 = gate.process(pcm: ttsEcho, rms: 0.30, duration: 0.1, playbackActive: true)
+        #expect(!gate.isOpen)
+        #expect(d2 == .init(send: Data(), didClose: false))
+
+        // Once playback finishes, user speech opens cleanly with NO leftover TTS echo in pre-roll
+        let d3 = gate.process(pcm: userVoice, rms: 0.06, duration: 0.1, playbackActive: false)
+        #expect(gate.isOpen)
+        #expect(d3 == .init(send: userVoice, didClose: false))
+    }
+
+    @Test func speechGateAdaptsNoiseFloorForSteadyHum() {
+        var gate = SpeechGate(minThreshold: 0.010, noiseMultiplier: 2.5, hysteresis: 0.7, hangoverSeconds: 0.75, preRollBytes: 4, initialNoiseFloor: 0.005)
+        let hum = Data([1, 2])
+
+        // Steady moderate ambient hum (~0.009, below initial 0.0125 threshold) raises noise floor smoothly
+        for _ in 0..<80 {
+            let d = gate.process(pcm: hum, rms: 0.009, duration: 0.1, playbackActive: false)
+            #expect(!gate.isOpen)
+            #expect(d.send.isEmpty)
+        }
+        #expect(gate.noiseFloor > 0.008)
+        #expect(gate.threshold > 0.020)
+
+        // Actual speech above adapted threshold still opens the gate
+        let speech = gate.process(pcm: hum, rms: 0.04, duration: 0.1, playbackActive: false)
+        #expect(gate.isOpen)
+        #expect(!speech.send.isEmpty)
+    }
 }

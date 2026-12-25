@@ -73,13 +73,45 @@ public final class Ears: @unchecked Sendable {
     private let lock = NSLock(), converting = NSLock()
     private var _engine = Engine.local
     private var audio: AVAudioEngine?, analyzer: SpeechAnalyzer?, feed: AsyncStream<AnalyzerInput>.Continuation?, reader: Task<Void, Never>?
-    private var grok: GrokSTT?, grokStart: CMTime?
+    private var grok: GrokSTT?, grokStart: CMTime?, gate = SpeechGate()
     private var converter: AVAudioConverter?, format: AVAudioFormat?
     private struct Piece { let raw: String, text: String, start: CMTime, end: CMTime }          // as it was heard, and what of it was not dealt with yet
-    private var kept: [Piece] = [], seen: [Piece] = [], from = CMTime.zero, hard = CMTime.zero, clock = CMTime.zero, told = CMTime.zero, _muted = false, cuts = 0
+    private var kept: [Piece] = [], seen: [Piece] = [], from = CMTime.zero, hard = CMTime.zero, clock = CMTime.zero, told = CMTime.zero, _muted = false, _speaking = false, _externalGating = true, cuts = 0
     private var line: Task<Void, Never>?, watch: NSObjectProtocol?, hints: [String] = []
     var storedHints: [String] { lock.withLock { hints } }
-    public var muted: Bool { get { lock.withLock { _muted } } set { lock.withLock { _muted = newValue }; if newValue { levels.rest() } } }
+    public var muted: Bool {
+        get { lock.withLock { _muted } }
+        set {
+            lock.withLock {
+                _muted = newValue
+                if newValue { gate.reset() }
+            }
+            if newValue { levels.rest() }
+        }
+    }
+    /// True while Terp is speaking its own reply (and during the brief post-speech echo window).
+    /// External STT gates audio during playback so Terp's own voice is not streamed or billed.
+    public var speaking: Bool {
+        get { lock.withLock { _speaking } }
+        set {
+            let remote: GrokSTT? = lock.withLock {
+                let changed = _speaking != newValue
+                _speaking = newValue
+                if newValue && changed {
+                    let wasOpen = gate.isOpen
+                    gate.reset()
+                    return wasOpen ? grok : nil
+                }
+                return nil
+            }
+            remote?.flush()
+        }
+    }
+    /// Enables silence (VAD) and TTS-playback gating for external STT streams (default true).
+    public var externalGating: Bool {
+        get { lock.withLock { _externalGating } }
+        set { lock.withLock { _externalGating = newValue; if !newValue { gate.reset() } } }
+    }
 
     public init() {}
 
@@ -123,7 +155,7 @@ public final class Ears: @unchecked Sendable {
             client.onError = { [weak self] msg in self?.broke(msg) }
             try await client.connect()
             let f = GrokSTT.audioFormat
-            lock.withLock { analyzer = nil; feed = nil; grok = client; grokStart = nil; format = f; kept = []; seen = []; from = .zero; hard = .zero; clock = .zero; told = .zero }
+            lock.withLock { analyzer = nil; feed = nil; grok = client; grokStart = nil; gate = SpeechGate(); format = f; kept = []; seen = []; from = .zero; hard = .zero; clock = .zero; told = .zero }
             return f
         }
     }
@@ -220,7 +252,7 @@ public final class Ears: @unchecked Sendable {
             let now = max(clock, told); from = max(from, min(place ?? now, now)); cuts += 1
             kept = place == nil ? [] : kept.compactMap { p in left(p.raw, p.start, p.end, true).map { Piece(raw: p.raw, text: $0, start: p.start, end: p.end) } }
             if let i = seen.lastIndex(where: { $0.end <= from }), i > 0 { seen.removeFirst(i) }
-            if question { hard = from }
+            if question { hard = from; gate.reset() }
             return (analyzer, min(from, clock), Self.join(kept.map(\.text)).flat, cuts)
         }
         let more = rest.isEmpty ? "" : Words.mend(rest)
@@ -246,11 +278,28 @@ public final class Ears: @unchecked Sendable {
     }
 
     private func take(_ b: AVAudioPCMBuffer) {
-        let (f, put, remote) = lock.withLock { (format, feed, grok) }
+        let (f, put, remote, isPlayback, gating) = lock.withLock { (format, feed, grok, _speaking, _externalGating) }
         guard let f, put != nil || remote != nil else { return }
         let quiet = muted
-        if !quiet, let c = b.floatChannelData { levels.take(UnsafeBufferPointer(start: c[0], count: Int(b.frameLength)), rate: b.format.sampleRate) }
+        var rms: Float = 0
+        if !quiet, let c = b.floatChannelData {
+            let samples = UnsafeBufferPointer(start: c[0], count: Int(b.frameLength))
+            rms = vDSP.rootMeanSquare(samples)
+            levels.take(samples, rate: b.format.sampleRate)
+        }
         guard !quiet else { return }
+
+        // For external STT, gate out Terp's own TTS playback before doing any format conversion.
+        if put == nil, let remote, gating, isPlayback {
+            let shouldFlush = lock.withLock { () -> Bool in
+                let wasOpen = gate.isOpen
+                gate.reset()
+                return wasOpen
+            }
+            if shouldFlush { remote.flush() }
+            return
+        }
+
         converting.lock(); defer { converting.unlock() }
         var out = b
         if b.format != f {
@@ -261,12 +310,23 @@ public final class Ears: @unchecked Sendable {
             out = made
         }
         guard out.frameLength > 0 else { return }
-        lock.withLock { clock = clock + CMTime(value: CMTimeValue(out.frameLength), timescale: CMTimeScale(f.sampleRate)) }
         if let put {
+            lock.withLock { clock = clock + CMTime(value: CMTimeValue(out.frameLength), timescale: CMTimeScale(f.sampleRate)) }
             put.yield(AnalyzerInput(buffer: out))
         } else if let remote, let ch = out.int16ChannelData {
-            let bytes = Int(out.frameLength) * MemoryLayout<Int16>.size * Int(f.channelCount)
-            remote.sendPCM(Data(bytes: ch[0], count: bytes))
+            let bytesPerFrame = MemoryLayout<Int16>.size * Int(f.channelCount)
+            let rawPCM = Data(bytes: ch[0], count: Int(out.frameLength) * bytesPerFrame)
+            let duration = Double(out.frameLength) / f.sampleRate
+            let decision: SpeechGate.Decision = lock.withLock {
+                guard _externalGating else { return SpeechGate.Decision(send: rawPCM, didClose: false) }
+                return gate.process(pcm: rawPCM, rms: rms, duration: duration, playbackActive: _speaking)
+            }
+            if !decision.send.isEmpty {
+                let sentFrames = decision.send.count / bytesPerFrame
+                lock.withLock { clock = clock + CMTime(value: CMTimeValue(sentFrames), timescale: CMTimeScale(f.sampleRate)) }
+                remote.sendPCM(decision.send)
+            }
+            if decision.didClose { remote.flush() }
         }
     }
 
@@ -336,7 +396,7 @@ public final class Ears: @unchecked Sendable {
         audio?.inputNode.removeTap(onBus: 0); audio?.stop(); audio = nil
         let (a, p, g) = lock.withLock {
             let x = (analyzer, feed, grok)
-            analyzer = nil; feed = nil; grok = nil; grokStart = nil; format = nil; kept = []; seen = []
+            analyzer = nil; feed = nil; grok = nil; grokStart = nil; gate.reset(); format = nil; kept = []; seen = []
             return x
         }
         p?.finish()

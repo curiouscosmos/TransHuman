@@ -364,7 +364,7 @@ import TerpCore
     func hangUp(keep: Bool = false) {
         if open || opening { ears.close() }
         if !keep, job != nil { sheet += 1 }                 // what should be written after this job is not any more: nobody knows where the cursor is then
-        round += 1; open = false; opening = false; awake = false; dictating = false; muted = false; ears.muted = false; endAfter = false; settling = false; heard = ""; ambient = ""; wakeHeard = ""; strippingWake = false; aiming = nil
+        round += 1; open = false; opening = false; awake = false; dictating = false; muted = false; ears.muted = false; ears.speaking = speaking; endAfter = false; settling = false; heard = ""; ambient = ""; wakeHeard = ""; strippingWake = false; aiming = nil
         if !busy { phase = .asleep; put("") }
         pilot.stopRolling(); if !keep { pilot.dropChoice() }
     }
@@ -456,10 +456,19 @@ import TerpCore
 
     private func sounding(_ on: Bool) {
         speaking = on
-        guard !on else { return }
+        if on {
+            ears.speaking = true
+            return
+        }
         deaf = Date().addingTimeInterval(0.35); lastWord = Date(); heard = ""; ambient = ""; wakeHeard = ""; strippingWake = false; ears.cut()
         let mine = round
-        Task { try? await Task.sleep(for: .milliseconds(360)); guard !self.speaking, mine == self.round else { return }; self.ears.cut(); self.finishPush() }
+        Task {
+            try? await Task.sleep(for: .milliseconds(360))
+            guard !self.speaking else { return }
+            self.ears.speaking = false
+            guard mine == self.round else { return }
+            self.ears.cut(); self.finishPush()
+        }
     }
 
     private func tick() {

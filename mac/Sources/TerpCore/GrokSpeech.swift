@@ -406,6 +406,17 @@ public final class GrokSTT: @unchecked Sendable {
         for frame in frames { cont.yield(frame) }
     }
 
+    /// Sends any remaining buffered PCM bytes (< 100 ms) immediately, e.g. when the VAD gate closes after speech.
+    public func flush() {
+        let (tail, cont): (Data?, AsyncStream<Data>.Continuation?) = lock.withLock {
+            guard !closed, !pending.isEmpty, let cont = outbound else { return (nil, nil) }
+            let data = pending
+            pending.removeAll(keepingCapacity: false)
+            return (data, cont)
+        }
+        if let tail, let cont { cont.yield(tail) }
+    }
+
     public func close() {
         let (ws, sess, sendTask, recvTask, pingTask, cont, waiter) = lock.withLock {
             () -> (URLSessionWebSocketTask?, URLSession?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, AsyncStream<Data>.Continuation?, CheckedContinuation<Void, Error>?) in
